@@ -394,7 +394,7 @@ public class FeeDocuments {
 
 	// ---------------------------------------------------------------- receipt
 
-	@Transactional(readOnly = true)
+	@Transactional // writes the receipt's verification record
 	public byte[] receipt(long paymentId) {
 		PaymentView p = payments.get(paymentId);
 		if (p.reversesPaymentId() != null) {
