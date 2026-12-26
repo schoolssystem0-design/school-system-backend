@@ -13,6 +13,11 @@ spring:
     password: ${DB_APP_PASSWORD:}
     hikari:
       maximum-pool-size: ${DB_POOL_SIZE:10}
+      # Railway Serverless sleeps a service only after 10 minutes without outbound traffic: close idle connections
+      # and never ping them.
+      minimum-idle: 0
+      idle-timeout: 60000
+      keepalive-time: 0
   flyway:
     # Migrations run as the database owner (Railway: the default postgres user).
     url: ${spring.datasource.url}
@@ -136,6 +141,16 @@ spring:
   config:
     activate:
       on-profile: staging
+  # The deployed development server must be able to sleep, so nothing may query the database more than every
+  # 10 minutes. Queued SMS and email can wait up to 30 minutes here.
+  session:
+    jdbc:
+      cleanup-cron: "0 0 * * * *"
+app:
+  outbox:
+    dispatch-delay-ms: 1800000
+  sms-gate:
+    check-delay-ms: 1800000
 logging:
   structured:
     format:

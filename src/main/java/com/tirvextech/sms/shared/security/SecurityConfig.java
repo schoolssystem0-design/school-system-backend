@@ -58,7 +58,9 @@ public class SecurityConfig {
 				.requestMatchers("/api/v1/auth/login", "/api/v1/auth/csrf", "/api/v1/auth/password-reset/**",
 						"/api/v1/auth/setup")
 				.permitAll()
-				.requestMatchers("/api/v1/platform/auth/login", "/api/v1/platform/auth/totp/enroll").permitAll()
+				.requestMatchers("/api/v1/platform/auth/login", "/api/v1/platform/auth/totp/enroll",
+						"/api/v1/platform/auth/password-reset/**")
+				.permitAll()
 				.requestMatchers("/api/v1/platform/**").hasAuthority(CurrentActor.SUPER_ADMIN_AUTHORITY)
 				.requestMatchers("/api/v1/public/**", "/api/v1/dev/**").permitAll()
 				.requestMatchers("/error").permitAll()

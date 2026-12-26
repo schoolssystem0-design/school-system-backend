@@ -59,6 +59,14 @@ class PlatformController {
 	record TotpEnrolRequest(@NotBlank @Size(max = 10) String code) {
 	}
 
+	record PlatformResetRequest(@NotBlank @Email @Size(max = 254) String email) {
+	}
+
+	/** 12 like the bootstrap password; 72 is the most bcrypt takes. */
+	record PlatformNewPasswordRequest(@NotBlank @Size(max = 100) String token,
+			@NotBlank @Size(min = 12, max = 72) String newPassword) {
+	}
+
 	record PlatformMe(long id, String email, String name, Long activeSchoolId, String activeSchoolCode,
 			String activeSchoolName) {
 
@@ -133,6 +141,21 @@ class PlatformController {
 				request.getHeader(HttpHeaders.USER_AGENT), request.getSession(true));
 		establish(principal, request, response);
 		return new PlatformLoginResponse("SIGNED_IN", null, null, PlatformMe.of(principal));
+	}
+
+	/** Always 202, whether or not the account exists (no account enumeration). */
+	@PublicEndpoint
+	@PostMapping("/auth/password-reset/request")
+	@ResponseStatus(HttpStatus.ACCEPTED)
+	void requestReset(@Valid @RequestBody PlatformResetRequest body, HttpServletRequest request) {
+		auth.requestPasswordReset(body.email(), request.getRemoteAddr());
+	}
+
+	@PublicEndpoint
+	@PostMapping("/auth/password-reset/confirm")
+	@ResponseStatus(HttpStatus.NO_CONTENT)
+	void confirmReset(@Valid @RequestBody PlatformNewPasswordRequest body) {
+		auth.confirmPasswordReset(body.token(), body.newPassword());
 	}
 
 	@PreAuthorize(SUPER_ADMIN)

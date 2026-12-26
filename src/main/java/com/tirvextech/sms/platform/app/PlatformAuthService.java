@@ -15,12 +15,17 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.HexFormat;
 import java.util.Locale;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.session.FindByIndexNameSessionRepository;
+import org.springframework.session.Session;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -39,6 +44,10 @@ public class PlatformAuthService {
 	static final String PENDING_EMAIL = "sms.platform.pendingEmail";
 
 	private static final Duration EMAIL_CODE_TTL = Duration.ofMinutes(10);
+
+	private static final Duration RESET_LINK_TTL = Duration.ofMinutes(30);
+
+	private static final Logger log = LoggerFactory.getLogger(PlatformAuthService.class);
 
 	private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -76,13 +85,21 @@ public class PlatformAuthService {
 
 	private final MessageSender messages;
 
+	private final FindByIndexNameSessionRepository<? extends Session> sessions;
+
+	private final String webBaseUrl;
+
 	private final String dummyHash;
 
 	private final SecondFactor secondFactor;
 
 	PlatformAuthService(PlatformUserRepository users, PasswordEncoder passwordEncoder, RateLimiter rateLimiter,
 			JdbcTemplate jdbc, PlatformTransactionManager transactionManager, Clock clock, MessageSender messages,
-			@Value("${app.platform.second-factor:email}") String secondFactorConfig) {
+			@Value("${app.platform.second-factor:email}") String secondFactorConfig,
+			FindByIndexNameSessionRepository<? extends Session> sessions,
+			@Value("${app.web-base-url:http://localhost:3000}") String webBaseUrl) {
+		this.sessions = sessions;
+		this.webBaseUrl = webBaseUrl.replaceAll("/+$", "");
 		this.users = users;
 		this.passwordEncoder = passwordEncoder;
 		this.rateLimiter = rateLimiter;
@@ -233,6 +250,46 @@ public class PlatformAuthService {
 			record(user, user.getEmail(), "SUCCESS", ip, userAgent);
 			return principal(user);
 		});
+	}
+
+	/** Emails a reset link if the address is an active super admin. Says nothing either way. */
+	public void requestPasswordReset(String email, String ip) {
+		rateLimiter.check("platform-reset:" + ip, 5, Duration.ofMinutes(15));
+		transaction.executeWithoutResult(tx -> {
+			PlatformUser user = users.findByEmailIgnoreCase(email.trim()).orElse(null);
+			if (user == null || !user.isActive()) {
+				return;
+			}
+			byte[] random = new byte[32];
+			RANDOM.nextBytes(random);
+			String token = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+			user.startPasswordReset(sha256(token), clock.instant().plus(RESET_LINK_TTL));
+			boolean sent = messages.send(OutgoingMessage.email(user.getEmail(), "Reset your platform password", """
+					Someone asked to reset the super admin password of the School Management Platform.
+
+					Open this link within 30 minutes to choose a new password:
+					%s
+
+					If this wasn't you, ignore this email; your password stays the same.
+					""".formatted(webBaseUrl + "/platform/reset-password?token=" + token)));
+			if (!sent) {
+				log.warn("Super admin password reset requested but the email could not be sent");
+			}
+		});
+	}
+
+	/** Uses a reset link once; the super admin's open sessions are ended. */
+	public void confirmPasswordReset(String token, String newPassword) {
+		Instant now = clock.instant();
+		long userId = transaction.execute(tx -> {
+			PlatformUser user = users.findByResetTokenHash(sha256(token))
+				.filter(found -> found.canReset(now))
+				.orElseThrow(() -> new ApiException(HttpStatus.UNPROCESSABLE_CONTENT, "LINK_INVALID",
+						"This link is invalid or has expired. Ask for a new one."));
+			user.resetPassword(passwordEncoder.encode(newPassword), now);
+			return user.getId();
+		});
+		sessions.findByPrincipalName("p" + userId).keySet().forEach(sessions::deleteById);
 	}
 
 	private static String generateDigits(int length) {

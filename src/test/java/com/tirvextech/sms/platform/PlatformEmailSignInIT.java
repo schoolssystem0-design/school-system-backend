@@ -1,5 +1,6 @@
 package com.tirvextech.sms.platform;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.tirvextech.sms.shared.messaging.DevOutbox;
@@ -44,6 +45,34 @@ class PlatformEmailSignInIT extends IntegrationTest {
 		String second = latestSignInCode();
 		client.platformLogin(email, "wrong-password", second).andExpect(status().isUnauthorized());
 		client.platformLogin(email, "owner-password-1", second).andExpect(status().isOk());
+	}
+
+	@Test
+	void forgottenPasswordIsResetThroughAnEmailedLink() throws Exception {
+		String email = "owner-" + UUID.randomUUID().toString().substring(0, 8) + "@platform.test";
+		String secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+		TestData.superAdmin(email, "owner-password-1", secret);
+		ApiClient signedIn = new ApiClient(mvc);
+		signedIn.platformLogin(email, "owner-password-1", secret).andExpect(status().isOk());
+		outbox.clear();
+		ApiClient client = new ApiClient(mvc);
+		client.post("/api/v1/platform/auth/password-reset/request", "{\"email\":\"nobody@platform.test\"}")
+			.andExpect(status().isAccepted());
+		assertThat(outbox.entries()).isEmpty();
+
+		client.post("/api/v1/platform/auth/password-reset/request", "{\"email\":\"" + email + "\"}")
+			.andExpect(status().isAccepted());
+		var link = Pattern.compile("/platform/reset-password\\?token=([\\w-]+)")
+			.matcher(outbox.entries().iterator().next().message().body());
+		assertThat(link.find()).isTrue();
+		String confirm = "{\"token\":\"" + link.group(1) + "\",\"newPassword\":\"a-brand-new-phrase\"}";
+		client.post("/api/v1/platform/auth/password-reset/confirm", confirm).andExpect(status().isNoContent());
+		client.post("/api/v1/platform/auth/password-reset/confirm", confirm).andExpect(status().is(422));
+
+		// The session opened with the old password is gone; only the new password works.
+		signedIn.get("/api/v1/platform/auth/me").andExpect(status().isUnauthorized());
+		client.platformLoginStep1(email, "owner-password-1").andExpect(status().isUnauthorized());
+		client.platformLogin(email, "a-brand-new-phrase", secret).andExpect(status().isOk());
 	}
 
 	private String latestSignInCode() {

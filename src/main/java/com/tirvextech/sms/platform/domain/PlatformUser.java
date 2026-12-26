@@ -53,6 +53,12 @@ public class PlatformUser {
 	@Column(name = "updated_at", nullable = false)
 	private Instant updatedAt = Instant.now();
 
+	@Column(name = "reset_token_hash", length = 64)
+	private String resetTokenHash;
+
+	@Column(name = "reset_expires_at")
+	private Instant resetExpiresAt;
+
 	@Version
 	private long version;
 
@@ -97,6 +103,26 @@ public class PlatformUser {
 	/** Staging recovery only: apply bootstrap password and clear lockout; keeps an enrolled authenticator if present. */
 	public void applyBootstrapPassword(String newPasswordHash, Instant now) {
 		passwordHash = newPasswordHash;
+		failedAttempts = 0;
+		lockedUntil = null;
+		updatedAt = now;
+	}
+
+	/** A newer link replaces the earlier one. */
+	public void startPasswordReset(String tokenHash, Instant expiresAt) {
+		resetTokenHash = tokenHash;
+		resetExpiresAt = expiresAt;
+	}
+
+	public boolean canReset(Instant now) {
+		return isActive() && resetExpiresAt != null && resetExpiresAt.isAfter(now);
+	}
+
+	/** Sets the new password, uses up the link and lifts any lockout. The second sign-in step stays as it was. */
+	public void resetPassword(String newPasswordHash, Instant now) {
+		passwordHash = newPasswordHash;
+		resetTokenHash = null;
+		resetExpiresAt = null;
 		failedAttempts = 0;
 		lockedUntil = null;
 		updatedAt = now;
