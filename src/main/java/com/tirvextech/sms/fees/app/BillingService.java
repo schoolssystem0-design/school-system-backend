@@ -9,6 +9,7 @@ import com.tirvextech.sms.shared.security.CurrentActor;
 import com.tirvextech.sms.shared.tenant.TenantContext;
 import com.tirvextech.sms.shared.validation.PakFormats;
 import com.tirvextech.sms.shared.web.ApiException;
+import com.tirvextech.sms.shared.year.AcademicYearLookup;
 import com.tirvextech.sms.shared.year.AcademicYearLookup.YearRef;
 import com.tirvextech.sms.shared.year.YearContext;
 import java.math.BigDecimal;
@@ -25,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -83,6 +85,8 @@ public class BillingService {
 
 	private final YearContext yearContext;
 
+	private final AcademicYearLookup years;
+
 	private final SettingsService settings;
 
 	private final NumberSequences sequences;
@@ -100,6 +104,7 @@ public class BillingService {
 	private final org.springframework.beans.factory.ObjectProvider<com.tirvextech.sms.shared.attendance.StudentAbsences> absences;
 
 	BillingService(JdbcTemplate jdbc, PlatformTransactionManager transactionManager, YearContext yearContext,
+			AcademicYearLookup years,
 			SettingsService settings, NumberSequences sequences, FeeLedger ledger, CreditApplier credit,
 			AuditService audit, JsonMapper json, Clock clock,
 			org.springframework.beans.factory.ObjectProvider<com.tirvextech.sms.shared.attendance.StudentAbsences> absences) {
@@ -107,6 +112,7 @@ public class BillingService {
 		this.jdbc = jdbc;
 		this.transaction = new TransactionTemplate(transactionManager);
 		this.yearContext = yearContext;
+		this.years = years;
 		this.settings = settings;
 		this.sequences = sequences;
 		this.ledger = ledger;
@@ -120,8 +126,60 @@ public class BillingService {
 
 	/** Not transactional itself: the run record and each chunk of students commit separately. */
 	public RunReport run(BillRunInput in, String idempotencyKey) {
-		String key = requireKey(idempotencyKey);
-		YearRef year = yearContext.requireWritable();
+		return run(in, requireKey(idempotencyKey), yearContext.requireWritable());
+	}
+
+	/**
+	 * Bills this month's monthly fees for the current year, if the school switched that on. A run is made only while
+	 * some student still has such a fee to be billed, so children admitted later in the month are picked up too, and
+	 * the database stops anyone being charged twice.
+	 */
+	public RunReport monthlyBills() {
+		LocalDate today = Amounts.today(clock);
+		YearRef year = years.current().orElse(null);
+		if (!settings.bool(SettingKey.AUTO_MONTHLY_BILLS) || year == null || today.isBefore(year.startDate())
+				|| today.isAfter(year.endDate())) {
+			return nothingToBill(List.of());
+		}
+		List<Missing> missing = new ArrayList<>();
+		Set<Long> headIds = new HashSet<>();
+		boolean[] due = { false };
+		jdbc.query("""
+				select s.id, s.name, s.gr_no, c.name, h.id, h.name,
+				       coalesce((select o.amount from student_fee_override o where o.student_id = s.id
+				                   and o.academic_year_id = e.academic_year_id and o.fee_head_id = h.id),
+				                (select f.amount from fee_structure f where f.academic_year_id = e.academic_year_id
+				                   and f.class_id = e.class_id and f.fee_head_id = h.id)),
+				       exists (select 1 from bill_line b where b.student_id = s.id and b.fee_head_id = h.id
+				                 and b.period_key = ?)
+				from student s
+				join enrolment e on e.student_id = s.id and e.academic_year_id = ?
+				     and e.effective_from <= ? and (e.effective_to is null or e.effective_to >= ?)
+				join school_class c on c.id = e.class_id
+				join fee_head h on h.status = 'ACTIVE' and h.system_code is null and h.frequency = 'MONTHLY'
+				where s.status = 'ACTIVE'""", rs -> {
+			headIds.add(rs.getLong(5));
+			BigDecimal amount = rs.getBigDecimal(7);
+			if (amount == null) {
+				missing.add(new Missing(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(6)));
+			}
+			else if (amount.signum() > 0 && !rs.getBoolean(8)) {
+				due[0] = true;
+			}
+		}, YearMonth.from(today).toString(), year.id(), Date.valueOf(today), Date.valueOf(today));
+		if (!due[0]) {
+			return nothingToBill(missing);
+		}
+		BillRunInput in = new BillRunInput(null, null, null, null, null, List.copyOf(headIds), null, null, null, null,
+				null, null);
+		return run(in, "auto-monthly-" + UUID.randomUUID(), year);
+	}
+
+	private static RunReport nothingToBill(List<Missing> missing) {
+		return new RunReport(0, "BILLS", "DONE", 0, 0, 0, 0, "0.00", "0.00", missing, false);
+	}
+
+	private RunReport run(BillRunInput in, String key, YearRef year) {
 		LocalDate today = Amounts.today(clock);
 		LocalDate issue = in.issueDate() == null ? today : in.issueDate();
 		if (issue.isBefore(year.startDate()) || issue.isAfter(year.endDate())) {

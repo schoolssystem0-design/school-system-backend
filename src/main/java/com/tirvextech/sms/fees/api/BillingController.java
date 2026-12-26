@@ -73,6 +73,13 @@ class BillingController {
 				body.familyIds(), body.excludeStudentIds(), body.applyCredit()), key);
 	}
 
+	/** Called when fee collection opens, so a cashier needs no bill permission. The server chooses everything. */
+	@PreAuthorize("hasAuthority('" + Permissions.FEES_PAYMENT_ADD + "')" + FeeSetupController.ALL)
+	@PostMapping("/monthly-bills")
+	RunReport monthlyBills() {
+		return billing.monthlyBills();
+	}
+
 	@PreAuthorize(VIEW)
 	@GetMapping("/bill-runs")
 	List<RunView> runs() {
